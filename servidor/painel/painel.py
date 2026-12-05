@@ -23,6 +23,12 @@ USUARIO = os.environ.get("ADL_PAINEL_USUARIO", "esney")
 SENHA = os.environ.get("ADL_PAINEL_SENHA", "")
 PORTA = int(os.environ.get("ADL_PAINEL_PORTA", "8090"))
 BLOQUEADO = "2000-01-01"
+PORTA_API = int(os.environ.get("ADL_API_PORTA", "21114"))
+ARQ_INFO = os.path.join(DADOS, "computadores.json")
+import threading
+import time
+_INFO_LOCK = threading.Lock()
+_ULTIMO = {}
 NOME_TESTE = "Periodo de teste"
 
 
@@ -50,6 +56,55 @@ def gravar_licencas(lic):
             nome = d["nome"].replace(";", ",").replace("\n", " ")
             f.write(f"{i};{d['vence']};{nome}\n")
     os.replace(tmp, ARQ_LIC)
+
+
+def ler_info():
+    try:
+        with open(ARQ_INFO, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def gravar_info(info):
+    tmp = ARQ_INFO + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(info, f, ensure_ascii=False)
+    os.replace(tmp, ARQ_INFO)
+
+
+def registrar_sysinfo(dados):
+    pid = str(dados.get("id", "")).strip()
+    if not pid.isalnum():
+        return False
+    with _INFO_LOCK:
+        info = ler_info()
+        atual = info.get(pid, {})
+        for chave, campo in (("hostname", "hostname"), ("username", "usuario"), ("os", "sistema"), ("version", "versao")):
+            v = str(dados.get(chave, "") or "").strip()[:80]
+            if v:
+                atual[campo] = v
+        atual["visto"] = int(time.time())
+        info[pid] = atual
+        gravar_info(info)
+    return True
+
+
+def registrar_batida(pid):
+    if not pid.isalnum():
+        return
+    agora = int(time.time())
+    _ULTIMO[pid] = agora
+
+
+def visto_em(pid, info):
+    t = max(_ULTIMO.get(pid, 0), int(info.get("visto", 0) or 0))
+    if not t:
+        return ""
+    if time.time() - t < 90:
+        return "Online agora"
+    d = dt.datetime.fromtimestamp(t, dt.timezone(dt.timedelta(hours=-3)))
+    return "Visto em " + d.strftime("%d/%m %H:%M")
 
 
 def ler_computadores():
@@ -123,7 +178,7 @@ form{display:inline-flex;gap:6px;align-items:center;margin:2px 0}
 input,select{border:1px solid #DCE5F2;border-radius:8px;padding:7px 9px;font:inherit;font-size:13px}
 button{border:0;border-radius:8px;padding:7px 12px;font:inherit;font-size:13px;cursor:pointer;background:#0068FF;color:#fff}
 button.sec{background:#fff;color:#003575;border:1px solid #DCE5F2}button.perigo{background:#fff;color:#C2412D;border:1px solid #F1C9C0}
-.id{font-family:ui-monospace,Menlo,monospace;font-weight:600}.mut{color:#5B6B82;font-size:12px}
+.on{color:#1E8E5A;font-weight:600;font-size:12px}.id{font-family:ui-monospace,Menlo,monospace;font-weight:600}.mut{color:#5B6B82;font-size:12px}
 .aviso{background:#E8F1FF;border:1px solid #C9DDFF;color:#003575;border-radius:10px;padding:12px 14px;margin-bottom:16px;font-size:14px}
 """
 
@@ -131,6 +186,7 @@ button.sec{background:#fff;color:#003575;border:1px solid #DCE5F2}button.perigo{
 def pagina(msg=""):
     lic = ler_licencas()
     pcs = ler_computadores()
+    infos = ler_info()
     ids = sorted(set(pcs) | set(lic), key=lambda i: (lic.get(i, {}).get("nome", "~").lower(), i))
     cont = {"ativa": 0, "vencendo": 0, "vencida": 0, "sem": 0, "bloqueada": 0, "teste": 0}
     linhas = []
@@ -143,11 +199,20 @@ def pagina(msg=""):
             txt = txt.replace("Ativa até", "Em teste até").replace("Vence em", "Teste acaba em")
         p = pcs.get(i, {})
         e = html.escape
+        inf = infos.get(i, {})
+        maquina = ", ".join(x for x in (inf.get("hostname", ""), inf.get("usuario", "")) if x)
+        sistema = inf.get("sistema", "")
+        visto = visto_em(i, inf)
         acoes = (
             f'<form method="post"><input type="hidden" name="id" value="{e(i)}">'
             f'<input name="nome" placeholder="Cliente" value="{"" if teste else e(d["nome"])}" style="width:150px">'
             f'<input name="meses" type="number" min="1" max="36" value="12" list="prazos" style="width:70px" title="Meses"> meses'
             f'<button name="acao" value="ativar">{"Renovar" if d["vence"] and not teste and cls != "bloqueada" else "Ativar"}</button></form> '
+        )
+        acoes += (
+            f'<form method="post"><input type="hidden" name="id" value="{e(i)}">'
+            f'<input name="nome" placeholder="Dar nome sem ativar" style="width:150px">'
+            f'<button class="sec" name="acao" value="nomear">Salvar nome</button></form> '
         )
         if d["vence"] and cls != "bloqueada":
             acoes += (
@@ -155,8 +220,10 @@ def pagina(msg=""):
                 f'<input type="hidden" name="id" value="{e(i)}"><button class="perigo" name="acao" value="bloquear">Bloquear</button></form>'
             )
         linhas.append(
-            f"<tr><td><span class='id'>{e(i)}</span><br><span class='mut'>{'Período de teste' if teste else (e(d['nome']) or 'sem nome')}</span></td>"
-            f"<td>{e(p.get('ip', '')) or '-'}<br><span class='mut'>registrado em {br(p.get('criado', ''))}</span></td>"
+            f"<tr><td><span class='id'>{e(i)}</span><br><b>{'Período de teste' if teste else (e(d['nome']) or 'sem nome')}</b>"
+            f"<br><span class='mut'>{e(maquina) or 'computador sem identificação ainda'}</span></td>"
+            f"<td>{e(sistema) or '-'}<br><span class='mut'>{e(p.get('ip', '')) or '-'}, desde {br(p.get('criado', ''))}</span>"
+            f"<br><span class='{'on' if visto == 'Online agora' else 'mut'}'>{e(visto)}</span></td>"
             f"<td><span class='tag {cls}'>{e(txt)}</span></td><td>{acoes}</td></tr>"
         )
     aviso = f'<div class="aviso">{html.escape(msg)}</div>' if msg else ""
@@ -176,7 +243,7 @@ def pagina(msg=""):
 <input name="meses" type="number" min="1" max="36" value="12" list="prazos" style="width:70px" title="Meses"> meses
 <datalist id="prazos"><option value="1"><option value="3"><option value="5"><option value="6"><option value="9"><option value="12"><option value="24"></datalist>
 <button name="acao" value="ativar">Ativar licença</button></form></section>
-<section><h2>Computadores</h2><table><thead><tr><th>ID e cliente</th><th>Origem</th><th>Licença</th><th>Ações</th></tr></thead>
+<section><h2>Computadores</h2><table><thead><tr><th>ID, cliente e computador</th><th>Sistema e acesso</th><th>Licença</th><th>Ações</th></tr></thead>
 <tbody>{''.join(linhas) or '<tr><td colspan=4>Nenhum computador registrado ainda.</td></tr>'}</tbody></table></section>
 <p class="mut">ADL Suporte, baseado no RustDesk (AGPL-3.0). Além do Lucro.</p></main></body></html>"""
 
@@ -248,6 +315,17 @@ class Painel(BaseHTTPRequestHandler):
             lic[pid] = {"vence": nova.isoformat(), "nome": g("nome") or atual.get("nome", "")}
             gravar_licencas(lic)
             msg = f"Licença de {pid} válida até {br(nova.isoformat())}."
+        elif acao == "nomear":
+            atual = lic.get(pid)
+            nome = g("nome")
+            if atual is None:
+                msg = "Esse computador ainda não está na lista de licenças."
+            elif not nome:
+                msg = "Digite um nome."
+            else:
+                atual["nome"] = nome
+                gravar_licencas(lic)
+                msg = f"Nome de {pid} salvo: {nome}."
         elif acao == "bloquear":
             atual = lic.get(pid, {})
             lic[pid] = {"vence": BLOQUEADO, "nome": atual.get("nome", "")}
@@ -261,8 +339,45 @@ class Painel(BaseHTTPRequestHandler):
         pass
 
 
+class Api(BaseHTTPRequestHandler):
+    def responder(self, texto, codigo=200):
+        b = texto.encode("utf-8")
+        self.send_response(codigo)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_POST(self):
+        n = min(int(self.headers.get("Content-Length", "0") or 0), 20000)
+        corpo = self.rfile.read(n).decode("utf-8", "replace")
+        caminho = self.path.split("?")[0]
+        try:
+            dados = json.loads(corpo) if corpo.strip() else {}
+        except ValueError:
+            dados = {}
+        if not isinstance(dados, dict):
+            dados = {}
+        if caminho == "/api/heartbeat":
+            registrar_batida(str(dados.get("id", "")))
+            return self.responder("{}")
+        if caminho == "/api/sysinfo":
+            registrar_sysinfo(dados)
+            return self.responder("OK")
+        if caminho == "/api/sysinfo_ver":
+            return self.responder("")
+        self.responder("", 404)
+
+    def do_GET(self):
+        self.responder("", 404)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
 if __name__ == "__main__":
     if not SENHA:
         raise SystemExit("Defina ADL_PAINEL_SENHA")
     print(f"Painel de licenças na porta {PORTA}", flush=True)
+    threading.Thread(target=ThreadingHTTPServer(("0.0.0.0", PORTA_API), Api).serve_forever, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORTA), Painel).serve_forever()
